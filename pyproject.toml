@@ -1,6 +1,6 @@
 [project]
-name = "zinnia-quark-lab"
-version = "0.1.0"
+name = "quark-lab"
+version = "0.2.0"
 description = "Native Waypoint world-model lab using Quark and an accelerated SDL renderer"
 requires-python = ">=3.11,<3.14"
 license = "GPL-3.0-or-later"
@@ -16,6 +16,8 @@ quark-lab = "quark_lab.cli:main"
 
 [dependency-groups]
 dev = [
+  "numpy>=2.3,<3",
+  "Pillow>=12,<13",
   "pytest>=9,<10",
   "ruff>=0.12,<1",
 ]

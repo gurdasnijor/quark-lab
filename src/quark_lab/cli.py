@@ -8,7 +8,8 @@ import sys
 import threading
 from pathlib import Path
 
-from quark_lab.runtime import DEFAULT_MODEL, GenerationWorker, default_size, resolve_seed
+from quark_lab.model_config import cache_root, quark_build
+from quark_lab.runtime import DEFAULT_MODEL, GenerationWorker, resolve_seed
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
@@ -29,7 +30,6 @@ def _play(args: argparse.Namespace) -> None:
     from quark_lab.display import run_native_window
 
     seed = resolve_seed(args.seed)
-    size = args.size or default_size(args.model)
     controls = ControllerState(mouse_sensitivity=args.mouse_sensitivity)
     stop = threading.Event()
     batches = queue.Queue(maxsize=1)
@@ -38,7 +38,10 @@ def _play(args: argparse.Namespace) -> None:
         model=args.model,
         quant=_resolve_quant(args.quant),
         seed=seed,
-        size=size,
+        size_override=args.size,
+        display_fps=args.display_fps,
+        engine_mode=args.engine_mode,
+        uncapped=args.uncapped,
         controls=controls,
         stop=stop,
         batches=batches,
@@ -50,7 +53,6 @@ def _play(args: argparse.Namespace) -> None:
         stop=stop,
         batches=batches,
         notices=notices,
-        display_fps=args.display_fps,
         vsync=not args.no_vsync,
         capture_dir=args.capture_dir,
         max_batches=args.batches,
@@ -66,9 +68,10 @@ def _bench(args: argparse.Namespace) -> None:
         model=args.model,
         quant=_resolve_quant(args.quant),
         seed=resolve_seed(args.seed),
-        size=args.size or default_size(args.model),
+        size=args.size,
         warmup=args.warmup,
         batches=args.batches,
+        engine_mode=args.engine_mode,
         json_output=args.json,
     )
 
@@ -79,6 +82,7 @@ def _probe() -> None:
     from quark.device import current_device
 
     device = current_device()
+    build = quark_build()
     render_drivers = [driver.name for driver in get_drivers()]
     print(f"{platform.system()} {platform.release()} · {platform.machine()}")
     print(f"{device.caps.name} · {device.caps.family.value} · {device.caps.arch_tag}")
@@ -89,6 +93,8 @@ def _probe() -> None:
     print(f"BF16 MMA: {device.caps.supports_bf16_mma} · fingerprint: {device.fingerprint()}")
     print(f"FP8 E4M3: {device.caps.supports_fp8_e4m3} · auto quant: {_resolve_quant('auto')}")
     print(f"SDL renderers: {', '.join(render_drivers)}")
+    print(f"Quark: {build.version}@{(build.commit or 'unknown')[:8]}")
+    print(f"Lab cache: {cache_root()}")
 
 
 def _require_supported_platform() -> None:
@@ -135,8 +141,15 @@ def _parser() -> argparse.ArgumentParser:
 
     play = commands.add_parser("play", help="open the native accelerated interactive window")
     _common(play)
-    play.add_argument("--display-fps", type=_positive_float, default=60.0)
+    play.add_argument("--display-fps", type=_positive_float, help="override model presentation FPS")
     play.add_argument("--mouse-sensitivity", type=_positive_float, default=0.002)
+    play.add_argument(
+        "--engine-mode",
+        choices=("auto", "sync", "split"),
+        default="auto",
+        help="auto uses this device/model's saved tuning result, then falls back to sync",
+    )
+    play.add_argument("--uncapped", action="store_true", help="generate without model-FPS pacing")
     play.add_argument("--no-vsync", action="store_true", help="disable SDL renderer vsync")
     play.add_argument("--capture-dir", type=Path, default=Path("captures"))
     play.add_argument(
@@ -148,6 +161,12 @@ def _parser() -> argparse.ArgumentParser:
     _common(bench)
     bench.add_argument("--warmup", type=_nonnegative_int, default=3)
     bench.add_argument("--batches", type=_positive_int, default=30)
+    bench.add_argument(
+        "--engine-mode",
+        choices=("both", "sync", "split"),
+        default="both",
+        help="benchmark both modes to save an auto-tuning profile",
+    )
     bench.add_argument("--json", action="store_true")
 
     commands.add_parser("probe", help="verify the Quark and SDL device paths")

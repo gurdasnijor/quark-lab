@@ -21,7 +21,6 @@ def run_native_window(
     stop: threading.Event,
     batches: queue.Queue[FrameBatch],
     notices: queue.SimpleQueue[RuntimeNotice],
-    display_fps: float,
     vsync: bool,
     capture_dir: Path,
     max_batches: int | None,
@@ -51,14 +50,16 @@ def run_native_window(
     worker.start()
     texture: Texture | None = None
     texture_size: tuple[int, int] | None = None
-    pending: deque[tuple[np.ndarray, bool]] = deque()
+    pending: deque[tuple[np.ndarray, bool, float]] = deque()
     latest: np.ndarray | None = None
     generation_samples: deque[float] = deque(maxlen=60)
+    render_samples: deque[float] = deque(maxlen=120)
+    subframes_per_batch = 4
     presented = 0
     presented_since_title = 0
     title_started = time.perf_counter()
     next_frame_at = title_started
-    interval = 1.0 / display_fps
+    interval = 1.0 / 60.0
     captured = False
     status = "starting"
     generated_batches = 0
@@ -125,9 +126,11 @@ def run_native_window(
                 except queue.Empty:
                     batch = None
                 if batch is not None:
-                    pending.extend((frame, batch.seed) for frame in batch.pixels)
+                    interval = 1.0 / batch.presentation_fps
+                    pending.extend((frame, batch.seed, interval) for frame in batch.pixels)
                     if not batch.seed:
                         generated_batches += 1
+                        subframes_per_batch = batch.subframes
                         generation_samples.append(batch.generation_seconds)
                         stop_after_pending = (
                             max_batches is not None and generated_batches >= max_batches
@@ -135,17 +138,19 @@ def run_native_window(
                     next_frame_at = max(next_frame_at, now)
 
             if pending and now >= next_frame_at:
-                latest, is_seed = pending.popleft()
+                latest, is_seed, interval = pending.popleft()
                 height, width = latest.shape[:2]
                 if texture_size != (width, height):
-                    texture = Texture(renderer, (width, height), streaming=True)
+                    texture = Texture(renderer, (width, height), streaming=True, scale_quality=1)
                     texture_size = (width, height)
                     renderer.logical_size = (width, height)
                 surface = pygame.image.frombuffer(latest, (width, height), "RGB")
+                render_started = time.perf_counter()
                 texture.update(surface)
                 renderer.clear()
                 renderer.blit(texture)
                 renderer.present()
+                render_samples.append(time.perf_counter() - render_started)
                 presented += 1
                 presented_since_title += 1
                 next_frame_at += interval
@@ -162,8 +167,16 @@ def run_native_window(
                 present_fps = presented_since_title / elapsed
                 if generation_samples:
                     mean = sum(generation_samples) / len(generation_samples)
-                    generated_fps = 4.0 / mean
-                    perf = f"{generated_fps:5.1f} generated · {present_fps:5.1f} presented fps"
+                    generated_fps = subframes_per_batch / mean
+                    render_ms = (
+                        1000.0 * sum(render_samples) / len(render_samples)
+                        if render_samples
+                        else 0.0
+                    )
+                    perf = (
+                        f"{generated_fps:5.1f} generated · {present_fps:5.1f} presented fps · "
+                        f"{render_ms:.2f}ms render"
+                    )
                 else:
                     perf = status
                 capture_hint = "mouse captured · Esc releases" if captured else "click to capture"
@@ -180,6 +193,12 @@ def run_native_window(
 
     if presented == 0:
         raise RuntimeError(f"Quark stopped before presenting a frame ({status})")
+    mean_render_ms = 1000.0 * sum(render_samples) / len(render_samples) if render_samples else 0.0
+    print(
+        f"[quark-lab] session complete · {presented} frames presented · "
+        f"{mean_render_ms:.3f}ms mean SDL upload/present",
+        flush=True,
+    )
 
 
 def _capture(pygame, frame: np.ndarray, capture_dir: Path) -> Path:

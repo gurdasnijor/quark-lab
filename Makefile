@@ -1,4 +1,4 @@
-.PHONY: setup probe test lint run bench
+.PHONY: setup probe test lint run bench tune
 
 MODEL ?= Overworld/Waypoint-1.5-1B-360P
 
@@ -19,4 +19,7 @@ run:
 	uv run quark-lab play $(if $(SEED),"$(SEED)",) --model "$(MODEL)"
 
 bench:
-	uv run quark-lab bench $(if $(SEED),"$(SEED)",) --model "$(MODEL)"
+	uv run quark-lab bench $(if $(SEED),"$(SEED)",) --model "$(MODEL)" --engine-mode sync
+
+tune:
+	uv run quark-lab bench $(if $(SEED),"$(SEED)",) --model "$(MODEL)" --engine-mode both
