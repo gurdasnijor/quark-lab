@@ -30,6 +30,9 @@ authenticated HTTPS or SSH.
 | click | capture the mouse; steer with mouse + WASD/letters/digits/arrows/Space/wheel |
 | Esc | release the mouse · press again to quit |
 | drop an image | restart the world from that picture (no model reload) |
+| O | choose a new seed image with the native file picker |
+| F1 | show/hide the controls overlay (shown on launch, fades once you play) |
+| F2 | diagnostics overlay: model/presented fps, upload time, backend selection |
 | F12 | save a PNG under `captures/` |
 
 The default model is `Overworld/Waypoint-1.5-1B-360P` (640×360), chosen for
