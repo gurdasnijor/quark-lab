@@ -1,8 +1,8 @@
+"""SDL window, events, and presentation. Talks only to WorldSession."""
+
 from __future__ import annotations
 
-import queue
 import sys
-import threading
 import time
 from collections import deque
 from datetime import datetime
@@ -10,18 +10,12 @@ from pathlib import Path
 
 import numpy as np
 
-from quark_lab.controls import ControllerState
-from quark_lab.runtime import FrameBatch, GenerationWorker, RuntimeNotice
+from quark_app.session import WorldSession
 
 
-def run_native_window(
+def run_app(
     *,
-    worker: GenerationWorker,
-    controls: ControllerState,
-    stop: threading.Event,
-    batches: queue.Queue[FrameBatch],
-    notices: queue.SimpleQueue[RuntimeNotice],
-    vsync: bool,
+    session: WorldSession,
     capture_dir: Path,
     max_batches: int | None,
     capture_first_generated: bool,
@@ -32,7 +26,7 @@ def run_native_window(
 
     pygame.init()
     window = Window(
-        "Quark Lab · starting",
+        "Quark · starting",
         size=(960, 540),
         resizable=True,
         allow_high_dpi=True,
@@ -42,12 +36,13 @@ def run_native_window(
     if renderer_index is None:
         pygame.quit()
         raise RuntimeError("SDL2 did not expose an accelerated renderer")
-    renderer = Renderer(window, index=renderer_index, accelerated=True, vsync=vsync)
+    renderer = Renderer(window, index=renderer_index, accelerated=True, vsync=True)
     renderer.draw_color = (0, 0, 0, 255)
     renderer.clear()
     renderer.present()
 
-    worker.start()
+    session.start()
+    controls = session.controls
     texture: Texture | None = None
     texture_size: tuple[int, int] | None = None
     pending: deque[tuple[np.ndarray, bool, float]] = deque()
@@ -72,7 +67,7 @@ def run_native_window(
         while True:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
-                    stop.set()
+                    session.stop()
                 elif event.type in (pygame.KEYDOWN, pygame.KEYUP):
                     pressed = event.type == pygame.KEYDOWN
                     if pressed and event.key == pygame.K_ESCAPE:
@@ -82,7 +77,7 @@ def run_native_window(
                             pygame.mouse.set_visible(True)
                             controls.release_all()
                         else:
-                            stop.set()
+                            session.stop()
                         continue
                     if pressed and event.key == pygame.K_F12 and latest is not None:
                         _capture(pygame, latest, capture_dir)
@@ -106,25 +101,18 @@ def run_native_window(
                 elif event.type == pygame.MOUSEWHEEL:
                     controls.scroll(event.y)
 
-            while True:
-                try:
-                    notice = notices.get_nowait()
-                except queue.Empty:
-                    break
+            while (notice := session.poll_notice()) is not None:
                 status = notice.message
-                print(f"[quark-lab] {status}", flush=True)
+                print(f"[quark] {status}", flush=True)
                 if notice.kind == "error":
                     raise RuntimeError(notice.message)
 
-            if stop.is_set():
+            if session.closing:
                 break
 
             now = time.perf_counter()
             if not pending:
-                try:
-                    batch = batches.get_nowait()
-                except queue.Empty:
-                    batch = None
+                batch = session.poll_frame()
                 if batch is not None:
                     interval = 1.0 / batch.presentation_fps
                     pending.extend((frame, batch.seed, interval) for frame in batch.pixels)
@@ -157,10 +145,10 @@ def run_native_window(
                 if capture_first_generated and not is_seed and not first_generated_captured:
                     capture_path = _capture(pygame, latest, capture_dir)
                     status = f"captured first generated frame at {capture_path}"
-                    print(f"[quark-lab] {status}", flush=True)
+                    print(f"[quark] {status}", flush=True)
                     first_generated_captured = True
                 if stop_after_pending and not pending:
-                    stop.set()
+                    session.stop()
 
             if now - title_started >= 0.5:
                 elapsed = now - title_started
@@ -180,22 +168,21 @@ def run_native_window(
                 else:
                     perf = status
                 capture_hint = "mouse captured · Esc releases" if captured else "click to capture"
-                window.title = f"Quark Lab · {perf} · {capture_hint} · F12 screenshot"
+                window.title = f"Quark · {perf} · {capture_hint} · F12 screenshot"
                 title_started = now
                 presented_since_title = 0
 
             clock.tick(240)
     finally:
-        stop.set()
+        session.close()
         controls.release_all()
-        worker.join(timeout=2.0)
         pygame.quit()
 
     if presented == 0:
         raise RuntimeError(f"Quark stopped before presenting a frame ({status})")
     mean_render_ms = 1000.0 * sum(render_samples) / len(render_samples) if render_samples else 0.0
     print(
-        f"[quark-lab] session complete · {presented} frames presented · "
+        f"[quark] session complete · {presented} frames presented · "
         f"{mean_render_ms:.3f}ms mean SDL upload/present",
         flush=True,
     )

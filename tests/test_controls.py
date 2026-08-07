@@ -1,4 +1,4 @@
-from quark_lab.controls import ControllerState
+from quark_app.controls import ControllerState
 
 
 def test_controller_tracks_held_keys_and_consumes_relative_input() -> None:

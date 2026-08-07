@@ -1,4 +1,4 @@
-from quark_lab import display
+from quark_app import ui as display
 
 
 def test_renderer_requires_metal_on_macos(monkeypatch) -> None:
