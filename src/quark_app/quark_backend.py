@@ -68,7 +68,7 @@ class UnsupportedModelError(ValueError):
         super().__init__(f"Quark App supports waypoint-1.5 models, got {model_type!r}")
 
 
-def runtime_config(engine: object, size_override: tuple[int, int] | None) -> ModelRuntimeConfig:
+def runtime_config(engine: object) -> ModelRuntimeConfig:
     model_cfg = engine.model_cfg
     model_type = getattr(model_cfg, "model_type", None)
     if model_type != "waypoint-1.5":
@@ -85,7 +85,7 @@ def runtime_config(engine: object, size_override: tuple[int, int] | None) -> Mod
         temporal_compression=temporal_compression,
         inference_fps=inference_fps,
         context_frames=context_frames,
-        seed_size=size_override or _seed_size(engine, model_cfg),
+        seed_size=_seed_size(engine, model_cfg),
     )
 
 
@@ -151,10 +151,16 @@ def load_seed_stack(path: Path, size: tuple[int, int], temporal_compression: int
             centering=(0.5, 0.5),
         )
         frame = np.asarray(rgb, dtype=np.uint8)
-    stack = np.repeat(frame[None, ...], temporal_compression, axis=0)
-    # Quark's CUDA path wraps this buffer directly: it must be uint8,
-    # contiguous, and owned by us (not a view into a PIL internal).
-    return np.ascontiguousarray(stack)
+    return np.ascontiguousarray(np.repeat(frame[None, ...], temporal_compression, axis=0))
+
+
+def seed_input(frames: np.ndarray, device_family: str) -> object:
+    """Adapt an owned uint8 seed stack to the selected Quark engine contract."""
+    if device_family == "cuda":
+        import torch
+
+        return torch.from_numpy(frames)
+    return frames
 
 
 def as_pixels(value: object) -> np.ndarray:
@@ -218,17 +224,17 @@ class QuarkBackend:
         *,
         model: str,
         quant: str,
-        size_override: tuple[int, int] | None = None,
         engine_factory: Callable[..., object] | None = None,
         ctrl_factory: Callable[..., object] | None = None,
         device_fingerprint: str | None = None,
+        device_family: str | None = None,
     ) -> None:
         self.model = model
         self.quant = quant
-        self.size_override = size_override
         self._engine_factory = engine_factory
         self._ctrl_factory = ctrl_factory
         self._device_fingerprint = device_fingerprint
+        self._device_family = device_family
         self._engine: object | None = None
         self.cfg: ModelRuntimeConfig | None = None
         self.build = quark_build()
@@ -236,11 +242,15 @@ class QuarkBackend:
 
     @property
     def device_fingerprint(self) -> str:
-        if self._device_fingerprint is None:
-            from quark.device import current_device
-
-            self._device_fingerprint = current_device().fingerprint()
+        self._load_device_identity()
+        assert self._device_fingerprint is not None
         return self._device_fingerprint
+
+    @property
+    def device_family(self) -> str:
+        self._load_device_identity()
+        assert self._device_family is not None
+        return self._device_family
 
     def load(self) -> float:
         """Create the engine (downloads weights on first run). Returns seconds."""
@@ -255,7 +265,7 @@ class QuarkBackend:
             quant=self.quant,
             taehv_cache_dir=self.root / "taehv",
         )
-        self.cfg = runtime_config(self._engine, self.size_override)
+        self.cfg = runtime_config(self._engine)
         return time.perf_counter() - started
 
     def profile(self) -> PerformanceProfile | None:
@@ -274,7 +284,8 @@ class QuarkBackend:
         started = time.perf_counter()
         if reset:
             self._engine.reset()  # type: ignore[attr-defined]
-        pixels = as_pixels(self._engine.append_frame(stack))  # type: ignore[attr-defined]
+        payload = seed_input(stack, self.device_family)
+        pixels = as_pixels(self._engine.append_frame(payload))  # type: ignore[attr-defined]
         return pixels, time.perf_counter() - started
 
     def generate(self, snapshot: object) -> np.ndarray:
@@ -297,6 +308,15 @@ class QuarkBackend:
             mouse=snapshot.mouse,  # type: ignore[attr-defined]
             scroll_wheel=snapshot.scroll_wheel,  # type: ignore[attr-defined]
         )
+
+    def _load_device_identity(self) -> None:
+        if self._device_fingerprint is not None and self._device_family is not None:
+            return
+        from quark.device import current_device
+
+        device = current_device()
+        self._device_fingerprint = self._device_fingerprint or device.fingerprint()
+        self._device_family = self._device_family or device.caps.family.value
 
 
 def _profile_path(
@@ -324,12 +344,6 @@ def _seed_size(engine: object, model_cfg: object) -> tuple[int, int]:
     if isinstance(declared, (list, tuple)) and len(declared) == 2:
         height, width = (int(value) for value in declared)
         return width, height
-
-    taehv = getattr(engine, "_taehv", None)
-    pixel_width = getattr(taehv, "_pix_w", None)
-    pixel_height = getattr(taehv, "_pix_h", None)
-    if isinstance(pixel_width, int) and isinstance(pixel_height, int):
-        return pixel_width, pixel_height
 
     cfg = engine.cfg
     patch_h, patch_w = cfg.patch

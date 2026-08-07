@@ -172,7 +172,10 @@ def run_app(
 
     def open_image(path: Path) -> None:
         nonlocal seed_name
-        session.load_seed(path)
+        if not session.load_seed(path):
+            show_toast(f"could not open {path.name}")
+            return
+        pending.clear()
         seed_name = path.name
         show_toast(f"creating a new world from {path.name}")
 

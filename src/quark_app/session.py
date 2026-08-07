@@ -69,9 +69,10 @@ class WorldSession:
         self._stop = threading.Event()
         self._batches: queue.Queue[FrameBatch] = queue.Queue(maxsize=1)
         self._notices: queue.SimpleQueue[StatusNotice] = queue.SimpleQueue()
-        self._commands: queue.SimpleQueue[tuple[str, Path]] = queue.SimpleQueue()
+        self._commands: queue.SimpleQueue[tuple[int, Path]] = queue.SimpleQueue()
         self._epoch_lock = threading.Lock()
         self._epoch = 0
+        self._active_epoch = 0  # model-thread-owned world currently in the engine
         self._thread = threading.Thread(target=self._run, name="quark-model", daemon=True)
 
     # ---- UI-facing API -------------------------------------------------
@@ -79,12 +80,19 @@ class WorldSession:
     def start(self) -> None:
         self._thread.start()
 
-    def load_seed(self, path: Path) -> None:
+    def load_seed(self, path: Path) -> bool:
         """Restart the world from a new image. Safe from the UI thread."""
+        path = path.expanduser().resolve()
+        if not path.is_file():
+            self._notify(f"seed rejected: image does not exist: {path}")
+            return False
         with self._epoch_lock:
             self._epoch += 1
+            epoch = self._epoch
         self.seed_path = path
-        self._commands.put(("seed", path))
+        self.controls.release_all()
+        self._commands.put((epoch, path))
+        return True
 
     def poll_frame(self) -> FrameBatch | None:
         """Newest same-world frame batch, or None. Never blocks."""
@@ -144,7 +152,16 @@ class WorldSession:
         )
 
         self._notify(f"seeding from {self.seed_path.name}")
-        self._seed(self.seed_path, cfg, presentation_fps, reset=False, sequence=0)
+        seeded = self._seed(
+            self.seed_path,
+            cfg,
+            presentation_fps,
+            reset=False,
+            sequence=0,
+            epoch=0,
+        )
+        if not seeded:
+            raise ValueError(f"initial seed rejected: {self.seed_path}")
         self._notices.put(StatusNotice("ready", f"ready · {mode} execution"))
 
         if mode == "split":
@@ -159,6 +176,7 @@ class WorldSession:
             sequence = self._drain_commands(cfg, presentation_fps, sequence)
             deadline = self._pace(deadline, cfg.batch_interval)
             snapshot = self.controls.consume()
+            epoch = self._active_epoch
             started = time.perf_counter()
             pixels = self._backend.generate(snapshot)
             if not self._put(
@@ -167,7 +185,7 @@ class WorldSession:
                     time.perf_counter() - started,
                     sequence=sequence,
                     presentation_fps=presentation_fps,
-                    epoch=self._current_epoch(),
+                    epoch=epoch,
                 )
             ):
                 break
@@ -216,9 +234,10 @@ class WorldSession:
                 sequence = self._drain_commands(cfg, presentation_fps, sequence)
                 deadline = self._pace(deadline, cfg.batch_interval)
                 snapshot = self.controls.consume()
+                epoch = self._active_epoch
                 started = time.perf_counter()
                 self._backend.submit(snapshot)
-                submitted.put((sequence, self._current_epoch(), started))
+                submitted.put((sequence, epoch, started))
                 sequence += 1
         finally:
             submit_done.set()
@@ -230,14 +249,24 @@ class WorldSession:
         presentation_fps: float,
         sequence: int,
     ) -> int:
+        latest: tuple[int, Path] | None = None
         while True:
             try:
-                command, path = self._commands.get_nowait()
+                latest = self._commands.get_nowait()
             except queue.Empty:
-                return sequence
-            if command == "seed" and cfg is not None:
-                self._seed(path, cfg, presentation_fps, reset=True, sequence=sequence)
-                sequence += 1
+                break
+        if latest is None or cfg is None:
+            return sequence
+        epoch, path = latest
+        self._seed(
+            path,
+            cfg,
+            presentation_fps,
+            reset=True,
+            sequence=sequence,
+            epoch=epoch,
+        )
+        return sequence + 1
 
     def _seed(
         self,
@@ -247,12 +276,17 @@ class WorldSession:
         *,
         reset: bool,
         sequence: int,
-    ) -> None:
+        epoch: int,
+    ) -> bool:
         try:
             pixels, seconds = self._backend.seed_world(path, reset=reset)
         except (OSError, ValueError) as error:
+            # The requested image was invalid, but this epoch is now active
+            # for delivery so the previous world can keep running.
+            self._active_epoch = epoch
             self._notify(f"seed rejected: {error}")
-            return
+            return False
+        self._active_epoch = epoch
         self._put(
             FrameBatch(
                 pixels,
@@ -260,11 +294,12 @@ class WorldSession:
                 sequence=sequence,
                 presentation_fps=presentation_fps,
                 seed=True,
-                epoch=self._current_epoch(),
+                epoch=epoch,
             )
         )
         if reset:
             self._notify(f"world reseeded from {path.name}")
+        return True
 
     def _pace(self, deadline: float, batch_interval: float) -> float:
         if self._uncapped:

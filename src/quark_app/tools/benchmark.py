@@ -20,6 +20,7 @@ from quark_app.quark_backend import (
     resolve_seed,
     runtime_config,
     save_profile,
+    seed_input,
 )
 
 
@@ -39,7 +40,6 @@ def benchmark(
     model: str,
     quant: str,
     seed: Path,
-    size: tuple[int, int] | None,
     warmup: int,
     batches: int,
     engine_mode: str,
@@ -54,8 +54,9 @@ def benchmark(
     started = time.perf_counter()
     engine = Engine(model, quant=quant, taehv_cache_dir=root / "taehv")
     model_load_seconds = time.perf_counter() - started
-    cfg = runtime_config(engine, size)
+    cfg = runtime_config(engine)
     seed_stack = load_seed_stack(seed, cfg.seed_size, cfg.temporal_compression)
+    seed_payload = seed_input(seed_stack, device.caps.family.value)
 
     modes = ("sync", "split") if engine_mode == "both" else (engine_mode,)
     results: list[ModeResult] = []
@@ -63,7 +64,7 @@ def benchmark(
     for mode in modes:
         engine.reset()
         started = time.perf_counter()
-        as_pixels(engine.append_frame(seed_stack))
+        as_pixels(engine.append_frame(seed_payload))
         seed_seconds = time.perf_counter() - started
         for _ in range(warmup):
             as_pixels(engine.gen_frame(CtrlInput()))
@@ -210,7 +211,6 @@ def main(argv: list[str]) -> None:
     parser.add_argument("seed", nargs="?", type=Path, help="seed image (cached sample if omitted)")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--quant", choices=("auto", "bf16", "fp8"), default="auto")
-    parser.add_argument("--size", type=_size, help="seed/output size override, WIDTHxHEIGHT")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--batches", type=int, default=30)
     parser.add_argument(
@@ -225,19 +225,8 @@ def main(argv: list[str]) -> None:
         model=args.model,
         quant=resolve_quant(args.quant),
         seed=resolve_seed(args.seed),
-        size=args.size,
         warmup=args.warmup,
         batches=args.batches,
         engine_mode=args.engine_mode,
         json_output=args.json,
     )
-
-
-def _size(value: str) -> tuple[int, int]:
-    try:
-        width, height = (int(part) for part in value.lower().split("x", maxsplit=1))
-    except (TypeError, ValueError):
-        raise argparse.ArgumentTypeError("size must be WIDTHxHEIGHT, for example 640x360")
-    if width <= 0 or height <= 0 or width % 2 or height % 2:
-        raise argparse.ArgumentTypeError("width and height must be positive even integers")
-    return width, height
