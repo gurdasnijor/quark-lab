@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quark_lab.model_config import UnsupportedModelError, runtime_config
+from quark_app.quark_backend import UnsupportedModelError, runtime_config
 
 
 def _engine(*, model_type: str = "waypoint-1.5", latent: tuple[int, int] = (8, 16)):
@@ -31,3 +31,35 @@ def test_runtime_config_honors_explicit_size() -> None:
 def test_runtime_config_rejects_unsupported_model() -> None:
     with pytest.raises(UnsupportedModelError):
         runtime_config(_engine(model_type="waypoint-1"), None)
+
+
+def test_profile_round_trip_and_mode_selection(tmp_path) -> None:
+    from quark_app.quark_backend import (
+        PerformanceProfile,
+        choose_mode,
+        load_profile,
+        save_profile,
+    )
+
+    profile = PerformanceProfile(
+        device="metal-m5",
+        model="model",
+        quant="bf16",
+        quark_commit="abc",
+        recommended_mode="sync",
+        sync_subframe_fps=42.0,
+        split_subframe_fps=40.0,
+    )
+    path = save_profile(tmp_path, profile)
+    assert path.is_file()
+    loaded = load_profile(
+        tmp_path,
+        device="metal-m5",
+        model="model",
+        quant="bf16",
+        quark_commit="abc",
+    )
+    assert loaded == profile
+    assert choose_mode("auto", loaded) == "sync"
+    assert choose_mode("split", loaded) == "split"
+    assert choose_mode("auto", None) == "sync"
