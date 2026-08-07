@@ -1,0 +1,38 @@
+[project]
+name = "zinnia-quark-lab"
+version = "0.1.0"
+description = "Native Waypoint world-model lab using Quark and an accelerated SDL renderer"
+requires-python = ">=3.11,<3.14"
+license = "GPL-3.0-or-later"
+dependencies = [
+  "numpy>=2.3,<3",
+  "Pillow>=12,<13",
+  "pygame-ce==2.5.6",
+  "quark[engine] @ git+https://github.com/Overworldai/quark.git@e2a14aab7c7ce47b40d412b0848ca9b202f6d9b3",
+]
+
+[project.scripts]
+quark-lab = "quark_lab.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=9,<10",
+  "ruff>=0.12,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quark_lab"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

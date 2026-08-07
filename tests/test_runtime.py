@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import queue
+import threading
+from pathlib import Path
+from typing import ClassVar
+
+import numpy as np
+from PIL import Image
+
+from quark_lab.controls import ControllerState
+from quark_lab.runtime import GenerationWorker, as_pixels, default_size, load_seed_stack
+
+
+class FakeTensor:
+    def __init__(self, value: np.ndarray) -> None:
+        self.value = value
+
+    def detach(self) -> FakeTensor:
+        return self
+
+    def cpu(self) -> FakeTensor:
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self.value
+
+
+class FakeEngine:
+    instances: ClassVar[list[FakeEngine]] = []
+
+    def __init__(self, model: str, quant: str) -> None:
+        assert quant == "bf16"
+        self.model = model
+        self.controls: list[object] = []
+        self.instances.append(self)
+
+    def append_frame(self, seed: np.ndarray) -> FakeTensor:
+        return FakeTensor(seed)
+
+    def gen_frame(self, ctrl: object) -> FakeTensor:
+        self.controls.append(ctrl)
+        return FakeTensor(np.zeros((4, 4, 8, 3), dtype=np.uint8))
+
+
+def test_seed_stack_resizes_and_repeats(tmp_path: Path) -> None:
+    path = tmp_path / "seed.png"
+    Image.new("RGB", (10, 10), "red").save(path)
+    result = load_seed_stack(path, (8, 4))
+    assert result.shape == (4, 4, 8, 3)
+    assert result.dtype == np.uint8
+    assert np.array_equal(result[0], result[3])
+
+
+def test_as_pixels_accepts_cpu_tensor_contract() -> None:
+    value = np.zeros((4, 2, 3, 3), dtype=np.uint8)
+    assert as_pixels(FakeTensor(value)).shape == value.shape
+
+
+def test_default_model_size_prefers_360p() -> None:
+    assert default_size("Overworld/Waypoint-1.5-1B-360P") == (640, 360)
+    assert default_size("Overworld/Waypoint-1.5-1B") == (1280, 720)
+
+
+def test_worker_emits_seed_and_generated_batch(tmp_path: Path) -> None:
+    path = tmp_path / "seed.png"
+    Image.new("RGB", (8, 4), "blue").save(path)
+    controls = ControllerState()
+    controls.keyboard(87, True)
+    stop = threading.Event()
+    batches = queue.Queue(maxsize=2)
+    notices = queue.SimpleQueue()
+    worker = GenerationWorker(
+        model="test-model",
+        quant="bf16",
+        seed=path,
+        size=(8, 4),
+        controls=controls,
+        stop=stop,
+        batches=batches,
+        notices=notices,
+        engine_factory=FakeEngine,
+        ctrl_factory=lambda **values: values,
+    )
+    worker.start()
+    seed_batch = batches.get(timeout=2)
+    generated_batch = batches.get(timeout=2)
+    stop.set()
+    worker.join(timeout=2)
+
+    assert seed_batch.seed
+    assert seed_batch.pixels.shape == (4, 4, 8, 3)
+    assert not generated_batch.seed
+    assert FakeEngine.instances[-1].controls[0]["button"] == {87}
