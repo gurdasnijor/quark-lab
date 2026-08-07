@@ -50,8 +50,9 @@ uv run quark diagnose      # device, renderer, quantization, and cache facts
 `benchmark` measures both Quark scheduling modes and records the faster one
 for this exact device, model, quantization, and Quark commit; the app uses
 that profile automatically (and defaults to sync when none exists). Re-run it
-after changing any of those inputs. Developer flags (`--quant`, `--size`,
-`--engine-mode`, batch counts) live on `benchmark`, not on the app.
+after changing any of those inputs. Developer flags (`--quant`, engine mode,
+and batch counts) live on `benchmark`, not on the app. Resolution is selected
+by the model; resizing a seed cannot change the model's output geometry.
 
 ## Architecture
 
@@ -69,10 +70,10 @@ quark.Engine
 ```
 
 The UI never sees threads, queues, engine modes, cache paths, or Quark
-tensors. Dropping an image calls `session.load_seed(path)`: the model thread
-finishes its current batch, resets Quark on the thread that owns the engine,
-encodes the new seed without reloading weights, and bumps a session epoch so
-queued frames from the previous world are discarded instead of presented.
+tensors. Dropping an image calls `session.load_seed(path)`, which immediately
+invalidates queued and in-flight output. The model thread finishes its current
+call, resets Quark on the thread that owns the engine, and encodes the new seed
+without reloading weights. Only then does the new epoch begin presenting.
 
 Waypoint 1.5 emits four decoded subframes per model step. At the model's
 nominal 60 presentation fps that means 15 fresh controller samples per second.

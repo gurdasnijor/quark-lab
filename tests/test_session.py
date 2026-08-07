@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +41,7 @@ class FakeEngine:
             temporal_compression=4,
             inference_fps=60,
             n_frames=512,
+            seed_target_size=(4, 8),
         )
         self.pending: FakeTensor | None = None
         self.instances.append(self)
@@ -64,14 +66,20 @@ class FakeEngine:
         return result
 
 
-def _session(seed: Path, *, engine_mode: str = "sync", display_fps: float | None = None):
+def _session(
+    seed: Path,
+    *,
+    engine_mode: str = "sync",
+    display_fps: float | None = None,
+    engine_factory=FakeEngine,
+):
     backend = QuarkBackend(
         model="test-model",
         quant="bf16",
-        size_override=(8, 4),
-        engine_factory=FakeEngine,
+        engine_factory=engine_factory,
         ctrl_factory=lambda **values: values,
         device_fingerprint="test-device",
+        device_family="metal",
     )
     return WorldSession(
         seed=seed,
@@ -150,6 +158,45 @@ def test_load_seed_resets_engine_and_discards_stale_frames(tmp_path: Path) -> No
     assert reseeded.epoch == 1
 
 
+def test_load_seed_drops_in_flight_generation_and_coalesces_requests(tmp_path: Path) -> None:
+    class BlockingEngine(FakeEngine):
+        def __init__(self, model: str, quant: str, **kwargs: object) -> None:
+            super().__init__(model, quant, **kwargs)
+            self.generation_started = threading.Event()
+            self.release_generation = threading.Event()
+
+        def gen_frame(self, ctrl: object) -> FakeTensor:
+            self.generation_started.set()
+            assert self.release_generation.wait(timeout=2)
+            return super().gen_frame(ctrl)
+
+    session = _session(
+        _seed_image(tmp_path / "first.png", "blue"),
+        engine_factory=BlockingEngine,
+    )
+    session.start()
+    assert _next_batch(session).seed
+    engine = FakeEngine.instances[-1]
+    assert isinstance(engine, BlockingEngine)
+    assert engine.generation_started.wait(timeout=2)
+
+    assert session.load_seed(_seed_image(tmp_path / "second.png", "green"))
+    assert session.load_seed(_seed_image(tmp_path / "third.png", "red"))
+    engine.release_generation.set()
+    first_new_world_batch = _next_batch(session)
+    session.close()
+
+    assert first_new_world_batch.seed
+    assert first_new_world_batch.epoch == 2
+    assert engine.resets == 1
+    assert tuple(engine.seeds[-1][0, 0, 0]) == (255, 0, 0)
+
+
+def test_load_seed_rejects_missing_path_without_changing_world(tmp_path: Path) -> None:
+    session = _session(_seed_image(tmp_path / "first.png", "blue"))
+    assert not session.load_seed(tmp_path / "missing.png")
+
+
 def test_split_session_uses_submit_and_drain(tmp_path: Path) -> None:
     session = _session(
         _seed_image(tmp_path / "seed.png", "blue"), engine_mode="split", display_fps=30
@@ -170,10 +217,10 @@ def test_error_surfaces_as_notice(tmp_path: Path) -> None:
     backend = QuarkBackend(
         model="test-model",
         quant="bf16",
-        size_override=(8, 4),
         engine_factory=ExplodingEngine,
         ctrl_factory=lambda **values: values,
         device_fingerprint="test-device",
+        device_family="metal",
     )
     session = WorldSession(
         seed=_seed_image(tmp_path / "seed.png", "blue"), uncapped=True, backend=backend
